@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cm-socks —— GOST 3 SOCKS5 代理一键部署与管理面板
+# cm-socks —— GOST 3 SOCKS5 代理 + VLESS 加密入口，一键部署与管理面板
 # https://github.com/CHIMOOO/cm-socks
 #
 #   cm          打开管理面板
@@ -17,6 +17,16 @@ PROXIES=$DIR/proxies.txt
 SERVICE=/etc/systemd/system/gost.service
 RAND_PORT_MIN=20000
 RAND_PORT_MAX=60000
+
+# VLESS + REALITY + Vision 入口：Xray 固定版本，按 SHA256 校验。
+XRAY_VERSION=26.11.9
+XRAY_BIN=/usr/local/bin/cm-xray
+XRAY_CONFIG=$DIR/xray.json
+XRAY_SERVICE=/etc/systemd/system/cm-xray.service
+VLESS_STATE=$DIR/vless.json
+VLESS_LINKS=$DIR/vless.txt
+VLESS_DEFAULT_PORT=443
+VLESS_DEFAULT_SNI=www.logitech.com
 
 if [[ -t 2 ]]; then
     RED=$'\e[31m' GREEN=$'\e[32m' YELLOW=$'\e[33m' CYAN=$'\e[36m' BOLD=$'\e[1m' RESET=$'\e[0m'
@@ -127,15 +137,18 @@ save_settings() {
         printf '# cm-socks 统一账号与端口，可用 cm account 修改\n'
         printf 'UNI_USER=%q\nUNI_PASS=%q\nV4_PORT=%q\nV6_START=%q\n' \
             "$UNI_USER" "$UNI_PASS" "$V4_PORT" "$V6_START"
+        printf '# 1 = SOCKS5 只在本机监听，外部只能经 VLESS 连（cm deploy 选择）\n'
+        printf 'SOCKS_LOCAL=%q\n' "$SOCKS_LOCAL"
     } > "$SETTINGS.tmp"
     mv -f "$SETTINGS.tmp" "$SETTINGS"
 }
 
 # 统一账号与端口，供「统一」「顺序」模式使用，只保存在本机 $SETTINGS。
 # 首次运行时：已有旧配置就沿用旧 IPv4 代理的端口和账号，否则随机生成。
-# 环境变量 CM_USER / CM_PASS / CM_PORT / CM_V6_PORT 可指定。创建成功后才保存。
+# 环境变量 CM_USER / CM_PASS / CM_PORT / CM_V6_PORT / SOCKS_LOCAL 可指定。创建成功后才保存。
 load_settings() {
-    UNI_USER='' UNI_PASS='' V4_PORT='' V6_START=''
+    local want_local=${SOCKS_LOCAL:-}
+    UNI_USER='' UNI_PASS='' V4_PORT='' V6_START='' SOCKS_LOCAL=0
     if [[ -f $SETTINGS ]]; then
         # shellcheck source=/dev/null
         source "$SETTINGS"
@@ -146,6 +159,7 @@ load_settings() {
     UNI_PASS=${CM_PASS:-$UNI_PASS}
     V4_PORT=${CM_PORT:-$V4_PORT}
     V6_START=${CM_V6_PORT:-$V6_START}
+    SOCKS_LOCAL=${want_local:-${SOCKS_LOCAL:-0}}
     [[ -n $UNI_USER ]] || UNI_USER="u$(rand_token 9)"
     [[ -n $UNI_PASS ]] || UNI_PASS="$(rand_token 20)"
     [[ -n $V4_PORT ]] || V4_PORT="$(rand_port)"
@@ -154,6 +168,22 @@ load_settings() {
     valid_pass "$UNI_PASS" || fail '密码不合法（不能含空格）'
     valid_port "$V4_PORT" || fail "IPv4 端口不合法：$V4_PORT"
     valid_port "$V6_START" || fail "IPv6 起始端口不合法：$V6_START"
+    [[ $SOCKS_LOCAL == [01] ]] || fail "SOCKS_LOCAL 只能是 0 或 1：$SOCKS_LOCAL"
+}
+
+# SOCKS5 是否只在本机监听（只部署 VLESS 时）。
+socks_local() { [[ -f $SETTINGS ]] && grep -qx 'SOCKS_LOCAL=1' "$SETTINGS"; }
+
+public_ipv4() {
+    local url ip
+    for url in https://api.ipify.org https://ipv4.icanhazip.com; do
+        if ip="$(curl --noproxy '*' -4 -fsS \
+            --connect-timeout 5 --max-time 15 "$url")"; then
+            printf '%s\n' "${ip//[[:space:]]/}"
+            return 0
+        fi
+    done
+    return 1
 }
 
 cmd_install() {
@@ -254,17 +284,13 @@ print(len(addresses))
 PY
 )"
 
-    SERVER_IP=''
-    for url in https://api.ipify.org https://ipv4.icanhazip.com; do
-        if SERVER_IP="$(curl --noproxy '*' -4 -fsS \
-            --connect-timeout 5 --max-time 15 "$url")"; then
-            break
-        fi
-    done
-    [[ -n $SERVER_IP ]] || fail '无法获取公网 IPv4'
+    SERVER_IP="$(public_ipv4)" || fail '无法获取公网 IPv4'
 
     printf '\n%s公网 IPv4：%s    可用 IPv6：%s 个%s\n\n' \
-        "$CYAN" "${SERVER_IP//[[:space:]]/}" "$v6_count" "$RESET" >&2
+        "$CYAN" "$SERVER_IP" "$v6_count" "$RESET" >&2
+    if [[ $SOCKS_LOCAL == 1 ]]; then
+        printf '%sSOCKS5 只在本机监听，外部经 VLESS 连接%s\n\n' "$CYAN" "$RESET" >&2
+    fi
 
     # 也可以预先指定：V4_MODE=keep|fixed|rand  V6_MODE=seq|rand  ENTRY=v6|v4
     local answer old_port old_user
@@ -304,7 +330,7 @@ PY
   2) 随机：每个 IPv6 使用随机端口和随机账号密码
 请输入 1 或 2 [默认 1]：")"
         fi
-        if [[ -z $ENTRY ]]; then
+        if [[ -z $ENTRY && $SOCKS_LOCAL == 0 ]]; then
             ENTRY="$(ask "请选择 IPv6 代理的连接地址：
   1) IPv6：用每条代理自己的 IPv6 连接，进出同一个 IPv6（客户端需要有 IPv6 网络）
   2) IPv4：统一用服务器公网 IPv4 连接，出口仍是各自的 IPv6
@@ -322,7 +348,16 @@ PY
         *)        fail "未知选项：$ENTRY" ;;
     esac
 
-    export SERVER_IP WORK V4_MODE V6_MODE ENTRY OLD_V4 \
+    # 要部署或已部署 VLESS 时，GOST 避开它的入口端口。
+    local want_vless=0
+    VLESS_BUSY=''
+    if [[ -n ${VLESS_PORT_SEL:-} ]]; then
+        want_vless=1 VLESS_BUSY=$VLESS_PORT_SEL
+    elif vless_enabled; then
+        want_vless=1 VLESS_BUSY="$(vless_py get port)"
+    fi
+
+    export SERVER_IP WORK V4_MODE V6_MODE ENTRY OLD_V4 SOCKS_LOCAL VLESS_BUSY \
         UNI_USER UNI_PASS V4_PORT V6_START RAND_PORT_MIN RAND_PORT_MAX
 
     # 生成 GOST 3 配置和端口/入口/出口/账号映射。
@@ -338,6 +373,7 @@ work = Path(os.environ["WORK"])
 v4_mode = os.environ["V4_MODE"]
 v6_mode = os.environ["V6_MODE"]
 entry = os.environ["ENTRY"]
+local_only = os.environ["SOCKS_LOCAL"] == "1"
 uni_user = os.environ["UNI_USER"]
 uni_pass = os.environ["UNI_PASS"]
 public = ipaddress.IPv4Address(os.environ["SERVER_IP"].strip())
@@ -366,6 +402,8 @@ for line in (work / "listen.txt").read_text().splitlines():
     port = fields[3].rsplit(":", 1)[-1]
     if port.isdigit():
         busy.add(int(port))
+if os.environ.get("VLESS_BUSY", "").isdigit():
+    busy.add(int(os.environ["VLESS_BUSY"]))
 
 # 已确定的端口，随机端口和顺序端口都要避开。
 reserved = set()
@@ -422,10 +460,12 @@ else:
     ]
 
 def v6_entry(family):
-    return family == "ipv6" and entry == "v6"
+    return family == "ipv6" and entry == "v6" and not local_only
 
 def listen_host(source, family):
-    # GOST 监听地址：IPv6 入口只监听这条代理自己的 IPv6。
+    # GOST 监听地址：IPv6 入口只监听这条代理自己的 IPv6；只部署 VLESS 时只监听本机。
+    if local_only:
+        return "127.0.0.1"
     return f"[{source}]" if v6_entry(family) else "0.0.0.0"
 
 def test_host(source, family):
@@ -434,6 +474,8 @@ def test_host(source, family):
 
 def show_host(source, family):
     # 输出给客户端的连接地址。
+    if local_only:
+        return "127.0.0.1"
     return f"[{source}]" if v6_entry(family) else str(public)
 
 config = {
@@ -563,11 +605,38 @@ PY
     install -m 600 "$WORK/proxies.txt" "$PROXIES"
     [[ -s $PROXIES ]] || warn '没有代理通过验证，请查看日志：cm log'
     printf '\n代理列表已保存到 %s，随时可用 cm list 查看\n' "$PROXIES" >&2
+
+    # VLESS 跟着新的代理更新：出口 IP 没变的，链接不变。
+    if (( want_vless )); then
+        printf '\n' >&2
+        run vless_apply "$SERVER_IP" "${VLESS_PORT_SEL:-}" "${VLESS_SNI_SEL:-}"
+        if (( RC != 0 )); then
+            if [[ $SOCKS_LOCAL == 1 ]]; then
+                warn 'SOCKS5 只在本机监听，VLESS 起来之前外部连不上；要先让 SOCKS5 对外：DEPLOY=socks5 cm deploy'
+            fi
+            fail 'VLESS 没有生效（SOCKS5 代理已更新好），排查后执行 cm vless setup'
+        fi
+        vless_print_links
+    fi
 }
 
 cmd_list() {
-    [[ -s $PROXIES ]] || fail '还没有代理，请先创建：cm create'
-    cat "$PROXIES"
+    local shown=0
+    if [[ -s $PROXIES ]]; then
+        if socks_local; then
+            printf '# SOCKS5（只在本机监听，外部请用下面的 VLESS 链接）\n' >&2
+        elif vless_enabled; then
+            printf '# SOCKS5\n' >&2
+        fi
+        cat "$PROXIES"
+        shown=1
+    fi
+    if vless_enabled && [[ -s $VLESS_LINKS ]]; then
+        printf '\n# VLESS（UUID 相当于密码）\n' >&2
+        cat "$VLESS_LINKS"
+        shown=1
+    fi
+    (( shown )) || fail '还没有代理，请先部署：cm deploy'
 }
 
 cmd_account() {
@@ -613,9 +682,621 @@ cmd_account() {
     esac
 }
 
+# ---------------------------------------------------------------------------
+# VLESS + REALITY + Vision 加密入口
+#
+#   客户端 --VLESS--> 服务器 :443（Xray）--本机 SOCKS5--> GOST 代理 --> 出口 IP
+#
+# 每个出口 IP 一个 VLESS 用户（UUID），Xray 按用户转给那条代理，出口不变。
+# 重建代理（cm create）后 Xray 配置自动跟上，已有链接不变。
+# ---------------------------------------------------------------------------
+
+read -r -d '' VLESS_PY <<'PY' || true
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import uuid
+from urllib.parse import quote
+
+DIR = os.environ["CM_DIR"]
+CONFIG = os.environ["CM_CONFIG"]
+STATE = os.environ["CM_VLESS_STATE"]
+XRAY = os.environ["CM_XRAY"]
+FLOW = "xtls-rprx-vision"
+# 经 VLESS 不许访问的目标：内网、本机、保留地址，以及服务器自己的地址（另加）。
+PRIVATE = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15",
+    "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+]
+DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+
+
+class Bad(Exception):
+    pass
+
+
+def load(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def save(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        if isinstance(data, str):
+            f.write(data)
+        else:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+
+
+def proxies():
+    """GOST 配置里的 SOCKS5 代理：监听地址、端口、出口 IP、账号。"""
+    found = []
+    for service in load(CONFIG, {}).get("services", []):
+        try:
+            host, port = service["addr"].rsplit(":", 1)
+            auth = service["handler"]["auth"]
+            found.append({
+                "host": host.strip("[]"),
+                "port": int(port),
+                "egress": str(ipaddress.ip_address(service["metadata"]["interface"])),
+                "user": auth["username"],
+                "pass": auth["password"],
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return found
+
+
+def dial(host):
+    """Xray 在本机连这条 SOCKS5 用的地址。"""
+    if host in ("", "0.0.0.0", "127.0.0.1"):
+        return "127.0.0.1"
+    if host in ("::", "::1"):
+        return "::1"
+    return host
+
+
+def own_addresses(extra):
+    found = set(extra)
+    try:
+        out = subprocess.run(["ip", "-j", "addr", "show"], capture_output=True,
+                             text=True, check=True).stdout
+        for interface in json.loads(out):
+            for info in interface.get("addr_info", []):
+                if "local" in info:
+                    found.add(info["local"])
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        pass
+    nets = set()
+    for value in found:
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        nets.add(f"{address}/{address.max_prefixlen}")
+    return sorted(nets)
+
+
+def check_sni(name):
+    """REALITY 借用伪装站的 TLS 握手：它得支持 TLS 1.3 和 HTTP/2，且这台服务器连得上。"""
+    name = name.strip().lower()
+    if not DOMAIN.fullmatch(name):
+        raise Bad(f"伪装站要写域名，例如 www.logitech.com：{name}")
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+    try:
+        with socket.create_connection((name, 443), timeout=8) as raw, \
+                ctx.wrap_socket(raw, server_hostname=name) as tls:
+            if tls.selected_alpn_protocol() != "h2":
+                raise Bad(f"{name} 不支持 HTTP/2，不适合做伪装站")
+    except ssl.SSLError:
+        raise Bad(f"{name} 不支持 TLS 1.3 或证书不对，不适合做伪装站") from None
+    except OSError:
+        raise Bad(f"这台服务器连不上 {name}:443") from None
+    return name
+
+
+def shown_egress(state, egress):
+    """IPv4 代理的出口是网卡地址（云主机上常是内网地址），对外显示成公网 IPv4。"""
+    return egress if ":" in egress else state["host"]
+
+
+def link(state, user_id, egress):
+    host = state["host"]
+    if ":" in host:
+        host = f"[{host}]"
+    query = "&".join([
+        "encryption=none", "flow=" + FLOW, "security=reality", "sni=" + state["sni"],
+        "fp=chrome", "pbk=" + state["public_key"], "sid=" + state["short_id"], "type=tcp",
+    ])
+    label = ("IPv6-" if ":" in egress else "IPv4-") + shown_egress(state, egress)
+    return f"vless://{user_id}@{host}:{state['port']}?{query}#{quote(label, safe='')}"
+
+
+def act_get(key):
+    value = load(STATE, {}).get(key)
+    if isinstance(value, bool):
+        value = int(value)
+    print("" if value is None else value)
+
+
+def act_init():
+    """生成 REALITY 密钥和 shortId；已有就沿用，链接不变。"""
+    state = load(STATE, {})
+    if not state.get("private_key"):
+        out = subprocess.run([XRAY, "x25519"], capture_output=True, text=True, check=True).stdout
+        private = public = None
+        for line in out.splitlines():
+            key, _, value = line.partition(":")
+            key = key.strip().lower().replace(" ", "")
+            if key == "privatekey":
+                private = value.strip()
+            elif key.startswith(("publickey", "password")):
+                public = value.strip()
+        for value in (private, public):
+            if not value or not re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+                raise Bad("没读懂 Xray 生成的密钥：\n" + out)
+        state.update(private_key=private, public_key=public)
+    state.setdefault("short_id", secrets.token_hex(8))
+    state.setdefault("users", {})
+    save(STATE, state)
+
+
+def act_portfree(port):
+    """stdin 是 ss -Hltnp 的输出：端口被别的程序（包括 GOST）占着就不行，自己的 cm-xray 不算。"""
+    port = int(port)
+    if port in {p["port"] for p in proxies()}:
+        sys.exit(1)
+    for line in sys.stdin:
+        fields = line.split()
+        if len(fields) >= 4 and fields[3].rsplit(":", 1)[-1] == str(port) and '"cm-xray"' not in line:
+            sys.exit(1)
+
+
+def act_sni(name):
+    print(check_sni(name))
+
+
+def act_build(host, port, sni, rotate):
+    """按现有 GOST 代理生成 Xray 配置、新状态和链接，写到 *.new.*，由 cm 检查通过后替换。"""
+    state = load(STATE, {})
+    if not state.get("private_key"):
+        raise Bad("还没有 VLESS 密钥：cm vless setup")
+    services = proxies()
+    if not services:
+        raise Bad("还没有 SOCKS5 代理，VLESS 没有出口：先执行 cm create")
+    state["host"] = host or state.get("host") or ""
+    state["port"] = int(port or state.get("port") or 0)
+    state["sni"] = sni or state.get("sni") or ""
+    if not (state["host"] and state["port"] and state["sni"]):
+        raise Bad("缺少服务器地址、入口端口或伪装站：cm vless setup")
+    state["enabled"] = True
+
+    # 每个出口 IP 一个 UUID：重建代理后链接不变，没了的出口就去掉。
+    old = state.get("users", {})
+    users = {p["egress"]: old.get(p["egress"]) or str(uuid.uuid4()) for p in services}
+    if rotate:
+        try:
+            rotate = str(ipaddress.ip_address(rotate))
+        except ValueError:
+            pass
+        matched = [p["egress"] for p in services
+                   if rotate in (p["egress"], shown_egress(state, p["egress"]), str(p["port"]))]
+        if not matched:
+            raise Bad(f"没找到出口 IP 或端口是 {rotate} 的代理（cm list 查看）")
+        for egress in matched:
+            users[egress] = str(uuid.uuid4())
+    state["users"] = users
+
+    clients = []
+    outbounds = [{"tag": "block", "protocol": "blackhole"}]
+    rules = [
+        # GOST 代理只走 TCP；UDP（QUIC）直接拒掉，浏览器会退回 TCP。
+        {"type": "field", "network": "udp", "outboundTag": "block"},
+        {"type": "field", "ip": PRIVATE + own_addresses([state["host"]]), "outboundTag": "block"},
+    ]
+    links = []
+    for p in services:
+        tag = "via-" + p["egress"]
+        clients.append({"id": users[p["egress"]], "flow": FLOW, "email": p["egress"]})
+        outbounds.append({"tag": tag, "protocol": "socks", "settings": {"servers": [{
+            "address": dial(p["host"]), "port": p["port"],
+            "users": [{"user": p["user"], "pass": p["pass"]}],
+        }]}})
+        rules.append({"type": "field", "user": [p["egress"]], "outboundTag": tag})
+        links.append(link(state, users[p["egress"]], p["egress"]))
+
+    config = {
+        "log": {"loglevel": "warning", "access": "none"},
+        "inbounds": [{
+            "tag": "vless",
+            "listen": "0.0.0.0",
+            "port": state["port"],
+            "protocol": "vless",
+            "settings": {"clients": clients, "decryption": "none"},
+            "streamSettings": {
+                "network": "raw",
+                "security": "reality",
+                "realitySettings": {
+                    "target": state["sni"] + ":443",
+                    "serverNames": [state["sni"]],
+                    "privateKey": state["private_key"],
+                    "shortIds": [state["short_id"]],
+                },
+            },
+        }],
+        "outbounds": outbounds,
+        # 按需解析域名，解析到内网或本机的域名也拦下。
+        "routing": {"domainStrategy": "IPOnDemand", "rules": rules},
+    }
+    save(os.path.join(DIR, "xray.new.json"), config)
+    save(os.path.join(DIR, "vless.new.json"), state)
+    save(os.path.join(DIR, "vless.new.txt"), "".join(line + "\n" for line in links))
+
+
+def act_off():
+    state = load(STATE, {})
+    state["enabled"] = False
+    save(STATE, state)
+
+
+def act_status(active):
+    state = load(STATE, {})
+    if state.get("enabled"):
+        status = "运行中" if active == "active" else f"未运行（{active or '未知'}）"
+    else:
+        status = "已停用"
+    print(f"VLESS：{status}    入口：{state.get('host', '?')}:{state.get('port', '?')}"
+          f"    伪装站：{state.get('sni', '?')}    用户：{len(state.get('users', {}))} 个")
+    print(f"公钥 pbk：{state.get('public_key')}    shortId：{state.get('short_id')}")
+    if state.get("enabled") and state.get("sni"):
+        try:
+            check_sni(state["sni"])
+            print(f"伪装站 {state['sni']}：正常")
+        except Bad as exc:
+            print(f"伪装站有问题：{exc}；VLESS 会连不上，换一个：VLESS_SNI=域名 cm vless setup")
+    print("完整链接（含 UUID，相当于密码）：cm vless links")
+
+
+def main():
+    action, *args = sys.argv[1:]
+    actions = {
+        "get": act_get, "init": act_init, "portfree": act_portfree, "sni": act_sni,
+        "build": act_build, "off": act_off, "status": act_status,
+    }
+    try:
+        actions[action](*args)
+    except Bad as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
+
+
+main()
+PY
+
+vless_py() {
+    CM_DIR=$DIR CM_CONFIG=$CONFIG CM_VLESS_STATE=$VLESS_STATE CM_XRAY=$XRAY_BIN \
+        python3 -c "$VLESS_PY" "$@"
+}
+
+vless_enabled() { [[ -f $VLESS_STATE && "$(vless_py get enabled)" == 1 ]]; }
+
+# 安装固定版本的 Xray 到 $XRAY_BIN，不碰系统里已有的 xray。
+install_xray() {
+    local ver asset sum tmp
+    ver="$("$XRAY_BIN" version 2>/dev/null || true)"
+    [[ ${ver%%$'\n'*} == *" $XRAY_VERSION "* ]] && return 0
+
+    case "$(uname -m)" in
+        x86_64|amd64)
+            asset=Xray-linux-64.zip
+            sum=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82 ;;
+        aarch64|arm64)
+            asset=Xray-linux-arm64-v8a.zip
+            sum=64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be ;;
+        armv7*)
+            asset=Xray-linux-arm32-v7a.zip
+            sum=19c51e08a6562705fb1cb032a84fd87df21d7e27b194f035be7e754dbe3a97b3 ;;
+        i?86)
+            asset=Xray-linux-32.zip
+            sum=225343a01db48e23c1d3091e7fa45971b0d12c20943927846a4a87da374e384d ;;
+        *)  fail "不支持的 CPU 架构：$(uname -m)" ;;
+    esac
+
+    tmp="$(mktemp)"
+    info "下载 Xray v${XRAY_VERSION}"
+    if ! curl -fL --retry 3 -o "$tmp" \
+        "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/${asset}"; then
+        rm -f -- "$tmp"
+        fail "下载 Xray 失败：$asset"
+    fi
+    if ! python3 - "$tmp" "$sum" "$XRAY_BIN.new" <<'PY'
+import hashlib
+import shutil
+import sys
+import zipfile
+
+archive, digest, target = sys.argv[1:4]
+with open(archive, "rb") as f:
+    if hashlib.sha256(f.read()).hexdigest() != digest:
+        sys.exit("Xray 安装包的 SHA256 对不上")
+with zipfile.ZipFile(archive) as z, z.open("xray") as src, open(target, "wb") as out:
+    shutil.copyfileobj(src, out)
+PY
+    then
+        rm -f -- "$tmp" "$XRAY_BIN.new"
+        fail 'Xray 校验或解压失败，未安装'
+    fi
+    rm -f -- "$tmp"
+    chmod 755 "$XRAY_BIN.new"
+    mv -f "$XRAY_BIN.new" "$XRAY_BIN"
+    ver="$("$XRAY_BIN" version 2>&1 || true)"
+    info "已安装：${ver%%$'\n'*}"
+}
+
+vless_write_unit() {
+    cat > "$XRAY_SERVICE.tmp" <<EOF
+[Unit]
+Description=cm-socks VLESS + REALITY entry (Xray) in front of GOST
+After=network-online.target gost.service
+Wants=network-online.target
+
+[Service]
+# systemd 以 root 打开只有 root 能读的配置，从标准输入交给 Xray；Xray 用临时用户运行。
+ExecStart=${XRAY_BIN} run -config stdin:
+StandardInput=file:${XRAY_CONFIG}
+StandardOutput=journal
+StandardError=journal
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 644 "$XRAY_SERVICE.tmp"
+    mv -f "$XRAY_SERVICE.tmp" "$XRAY_SERVICE"
+}
+
+# 备好 VLESS 要用的：Xray、密钥、入口端口、伪装站。都没问题才往下走，
+# 选好的端口和伪装站放进 VLESS_PORT_SEL / VLESS_SNI_SEL，生效后才写进状态。
+vless_prepare() {
+    local interactive=${1:-} ver port sni answer
+    ver="$(systemctl --version 2>/dev/null | sed -n '1s/^systemd \([0-9]*\).*/\1/p')"
+    if [[ -z $ver ]] || (( ver < 236 )); then
+        fail "VLESS 需要 systemd 236 或更新的系统（当前：${ver:-未知}），CentOS 7 这类老系统不支持"
+    fi
+    install_deps
+    install_xray
+    install -d -m 700 "$DIR"
+    vless_py init
+
+    port=${VLESS_PORT:-$(vless_py get port)}
+    port=${port:-$VLESS_DEFAULT_PORT}
+    sni=${VLESS_SNI:-$(vless_py get sni)}
+    sni=${sni:-$VLESS_DEFAULT_SNI}
+    if [[ -n $interactive ]]; then
+        if [[ -z ${VLESS_PORT:-} ]]; then
+            answer="$(ask "VLESS 入口端口 [默认 ${port}]：")"
+            port=${answer:-$port}
+        fi
+        if [[ -z ${VLESS_SNI:-} ]]; then
+            answer="$(ask "伪装站域名 [默认 ${sni}]：")"
+            sni=${answer:-$sni}
+        fi
+    fi
+
+    valid_port "$port" || fail "端口不合法：$port"
+    ss -Hltnp | vless_py portfree "$port" ||
+        fail "端口 ${port} 已被占用（网站、别的程序或 SOCKS5 代理），换一个：VLESS_PORT=端口 cm vless setup"
+    info "检查伪装站 ${sni}…"
+    sni="$(vless_py sni "$sni")" ||
+        fail '伪装站不能用，换一个：VLESS_SNI=域名 cm vless setup'
+    (( port == 443 )) || warn "入口用 ${port} 而不是 443，更容易被识别和封锁"
+    VLESS_PORT_SEL=$port
+    VLESS_SNI_SEL=$sni
+}
+
+# 按现有 GOST 代理生成 Xray 配置，检查通过才替换并重启；起不来就换回原来的。
+#   vless_apply 公网IPv4 端口 伪装站 [要换UUID的出口IP或端口]，前三个留空则沿用。
+vless_apply() {
+    local host=${1:-} port=${2:-} sni=${3:-} rotate=${4:-} out f was_active=0
+    install_xray
+    vless_py build "$host" "$port" "$sni" "$rotate"
+    if ! out="$("$XRAY_BIN" run -test -config "$DIR/xray.new.json" 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        rm -f -- "$DIR/xray.new.json" "$DIR/vless.new.json" "$DIR/vless.new.txt"
+        fail 'Xray 配置检查没通过，没有生效'
+    fi
+
+    if systemctl is-active --quiet cm-xray.service; then was_active=1; fi
+    for f in "$XRAY_CONFIG" "$VLESS_STATE" "$VLESS_LINKS"; do
+        if [[ -f $f ]]; then cp -p "$f" "$f.bak"; else rm -f -- "$f.bak"; fi
+    done
+    mv -f "$DIR/xray.new.json" "$XRAY_CONFIG"
+    mv -f "$DIR/vless.new.json" "$VLESS_STATE"
+    mv -f "$DIR/vless.new.txt" "$VLESS_LINKS"
+    vless_write_unit
+    systemctl daemon-reload
+    systemctl enable cm-xray.service >/dev/null 2>&1
+    systemctl restart cm-xray.service || true
+    sleep 1
+
+    if ! systemctl is-active --quiet cm-xray.service; then
+        journalctl -u cm-xray.service -n 10 --no-pager >&2 || true
+        for f in "$XRAY_CONFIG" "$VLESS_STATE" "$VLESS_LINKS"; do
+            if [[ -f $f.bak ]]; then mv -f "$f.bak" "$f"; else rm -f -- "$f"; fi
+        done
+        if (( was_active )); then
+            systemctl restart cm-xray.service || true
+        else
+            systemctl disable --now cm-xray.service >/dev/null 2>&1 || true
+        fi
+        fail 'VLESS 服务没起来，已恢复原样；完整日志：journalctl -u cm-xray -n 50 --no-pager'
+    fi
+    rm -f -- "$XRAY_CONFIG.bak" "$VLESS_STATE.bak" "$VLESS_LINKS.bak"
+}
+
+vless_print_links() {
+    printf '\n%sVLESS 链接（UUID 相当于密码，别外传）：%s\n' "$CYAN" "$RESET" >&2
+    cat "$VLESS_LINKS"
+    printf '\n请在云安全组 / 防火墙放行 TCP %s，脚本不改防火墙。\n' "$(vless_py get port)" >&2
+}
+
+vless_setup() {
+    local host
+    [[ -f $CONFIG ]] || fail '还没有 SOCKS5 代理，VLESS 没有出口：先执行 cm create，或用 cm deploy 一起部署'
+    vless_prepare "${1:-}"
+    host="$(public_ipv4)" || host="$(vless_py get host)"
+    [[ -n $host ]] || fail '无法获取公网 IPv4'
+    vless_apply "$host" "$VLESS_PORT_SEL" "$VLESS_SNI_SEL"
+    info "VLESS 已开启：入口 TCP ${VLESS_PORT_SEL}，伪装站 ${VLESS_SNI_SEL}"
+    vless_print_links
+    if ! socks_local; then
+        printf 'SOCKS5 仍对外开放；客户端都换成 VLESS 后，可执行 DEPLOY=vless cm deploy 改成只在本机监听。\n' >&2
+    fi
+}
+
+# 生效过一次才会有入口端口；只生成过密钥不算部署。
+vless_deployed() { [[ -n "$(vless_py get port)" ]]; }
+
+vless_status() {
+    if ! vless_deployed; then
+        printf 'VLESS：未部署（cm vless setup，或 cm deploy 选 1 或 3）\n'
+        return 0
+    fi
+    vless_py status "$(systemctl is-active cm-xray.service 2>/dev/null || true)"
+}
+
+vless_links() {
+    vless_enabled || fail 'VLESS 还没开启：cm vless setup'
+    cat "$VLESS_LINKS"
+}
+
+vless_rotate() {
+    local selector=${1:-}
+    vless_enabled || fail 'VLESS 还没开启：cm vless setup'
+    [[ -n $selector ]] || selector="$(ask '要换 UUID 的代理（出口 IP 或 SOCKS5 端口）：')"
+    [[ -n $selector ]] || fail '用法：cm vless rotate 出口IP或端口'
+    vless_apply '' '' '' "$selector"
+    info '已换新 UUID，旧链接立即失效。现在的链接：'
+    cat "$VLESS_LINKS"
+}
+
+vless_off() {
+    if ! vless_deployed; then
+        printf 'VLESS 没有部署\n' >&2
+        return 0
+    fi
+    systemctl disable --now cm-xray.service >/dev/null 2>&1 || true
+    vless_py off
+    info 'VLESS 已停用；密钥和 UUID 都保留，cm vless setup 重新开启后链接不变'
+    if socks_local; then
+        warn 'SOCKS5 只在本机监听，现在外部连不上；改回对外：DEPLOY=socks5 cm deploy'
+    fi
+}
+
+cmd_vless() {
+    case "${1:-}" in
+        ''|status)  vless_status ;;
+        setup)      vless_setup ask ;;
+        links)      vless_links ;;
+        rotate)     vless_rotate "${2:-}" ;;
+        off)        vless_off ;;
+        *)          usage >&2; exit 1 ;;
+    esac
+}
+
+vless_menu() {
+    local choice
+    vless_status
+    printf '\n  1) 部署 / 更新（入口端口、伪装站）\n  2) 查看 VLESS 链接\n  3) 换 UUID（旧链接作废）\n  4) 停用 VLESS\n  0) 返回\n' >&2
+    choice="$(ask '请选择：')"
+    printf '\n' >&2
+    case "$choice" in
+        1)      vless_setup ask ;;
+        2)      vless_links ;;
+        3)      vless_rotate ;;
+        4)      vless_off ;;
+        ''|0)   ;;
+        *)      warn "无效选项：$choice" ;;
+    esac
+}
+
+# 一键部署：选择 SOCKS5、VLESS 或全部。DEPLOY=all|socks5|vless 免交互。
+cmd_deploy() {
+    local mode=${DEPLOY:-} answer
+    if [[ -z $mode ]]; then
+        mode="$(ask "请选择部署方式：
+  1) 全部：SOCKS5 代理 + VLESS 加密入口
+  2) 只装 SOCKS5
+  3) 只装 VLESS：SOCKS5 只在本机监听，外部只能经 VLESS 连接
+请输入 1、2 或 3 [默认 1]：")"
+    fi
+    case "$mode" in
+        ''|1|all)   mode=all ;;
+        2|socks5)   mode=socks5 ;;
+        3|vless)    mode=vless ;;
+        *)          fail "未知选项：$mode" ;;
+    esac
+
+    if [[ $mode == vless && -z ${DEPLOY:-} && -f $CONFIG ]] && ! socks_local; then
+        answer="$(ask '已有对外的 SOCKS5 代理，改成只在本机监听后，直接连 SOCKS5 的客户端会断开。继续？[y/N]：')"
+        [[ $answer == [yY] ]] || fail '已取消，没有改动'
+    fi
+
+    cmd_install
+    case $mode in
+        socks5)
+            SOCKS_LOCAL=0 cmd_create
+            ;;
+        all)
+            SOCKS_LOCAL=0 cmd_create
+            # 重新部署时 VLESS 已随 cm create 更新过，就不再重复。
+            if vless_enabled && systemctl is-active --quiet cm-xray.service; then
+                return 0
+            fi
+            printf '\n' >&2
+            run vless_setup
+            (( RC == 0 )) || fail 'SOCKS5 已部署好；VLESS 没有部署成功，按上面的提示处理后执行 cm vless setup'
+            ;;
+        vless)
+            # 先备好 VLESS，不满足就停在这里，SOCKS5 原样不动。
+            vless_prepare
+            SOCKS_LOCAL=1 cmd_create
+            ;;
+    esac
+}
+
 need_config() { [[ -f $SERVICE ]] || fail '还没有创建代理：cm create'; }
 
-cmd_status() { systemctl status gost.service --no-pager || true; }
+cmd_status() {
+    systemctl status gost.service --no-pager || true
+    if [[ -f $XRAY_SERVICE ]]; then
+        printf '\n' >&2
+        systemctl status cm-xray.service --no-pager || true
+    fi
+}
 
 cmd_restart() {
     need_config
@@ -623,14 +1304,28 @@ cmd_restart() {
     sleep 1
     systemctl is-active --quiet gost.service || fail '启动失败，请查看日志：cm log'
     info 'gost 服务已重启'
+    if vless_enabled; then
+        systemctl restart cm-xray.service
+        sleep 1
+        systemctl is-active --quiet cm-xray.service || fail 'VLESS 启动失败，请查看日志：cm log'
+        info 'VLESS 服务已重启'
+    fi
 }
 
 cmd_stop() {
     systemctl stop gost.service
     info 'gost 服务已停止'
+    if [[ -f $XRAY_SERVICE ]]; then
+        systemctl stop cm-xray.service
+        info 'VLESS 服务已停止'
+    fi
 }
 
-cmd_log() { journalctl -u gost.service -n 50 --no-pager || true; }
+cmd_log() {
+    local units=(-u gost.service)
+    [[ ! -f $XRAY_SERVICE ]] || units+=(-u cm-xray.service)
+    journalctl "${units[@]}" -n 50 --no-pager || true
+}
 
 # 从最新 Release 的标签下载：main 分支的 raw 地址有 5 分钟 CDN 缓存，刚推送的修复拿不到。
 latest_ref() {
@@ -656,10 +1351,11 @@ cmd_update() {
 
 cmd_uninstall() {
     local answer
-    answer="$(ask "确认卸载？将停止 gost 服务并删除服务、${DIR}（含全部代理账号）和 cm 命令 [y/N]：")"
+    answer="$(ask "确认卸载？将停止 gost 和 VLESS 服务，删除服务、${DIR}（含全部代理账号和 VLESS 密钥）、cm 和 cm-xray 命令 [y/N]：")"
     [[ $answer == [yY] ]] || { printf '已取消\n' >&2; return 0; }
     systemctl disable --now gost.service >/dev/null 2>&1 || true
-    rm -f -- "$SERVICE"
+    systemctl disable --now cm-xray.service >/dev/null 2>&1 || true
+    rm -f -- "$SERVICE" "$XRAY_SERVICE" "$XRAY_BIN"
     systemctl daemon-reload
     rm -rf -- "$DIR"
     answer="$(ask "是否同时删除 gost 程序 $(command -v gost || echo "$GOST_INSTALL")？[y/N]：")"
@@ -672,33 +1368,44 @@ cmd_uninstall() {
 
 usage() {
     cat <<EOF
-cm-socks —— GOST 3 SOCKS5 代理部署与管理面板
+cm-socks —— GOST 3 SOCKS5 代理 + VLESS 加密入口，部署与管理面板
 
 用法：cm [命令]
-  (无)        打开管理面板
-  install     安装依赖和 GOST（已是最新则跳过）
-  create      创建 / 重建 SOCKS5 代理
-  list        查看代理列表
-  account     修改统一账号 / 端口
-  status      服务状态
-  restart     重启服务
-  stop        停止服务
-  log         查看最近日志
-  update      更新 cm 到最新版
-  uninstall   卸载
+  (无)          打开管理面板
+  deploy        一键部署：选择全部 / 只装 SOCKS5 / 只装 VLESS
+  install       安装依赖和 GOST（已是最新则跳过）
+  create        创建 / 重建 SOCKS5 代理（VLESS 自动跟上）
+  list          查看代理列表（SOCKS5 和 VLESS 链接）
+  account       修改统一账号 / 端口
+  status        服务状态
+  restart       重启服务
+  stop          停止服务
+  log           查看最近日志
+  update        更新 cm 到最新版
+  uninstall     卸载
 
-免交互创建（环境变量）：
+  vless         VLESS 状态
+  vless setup   部署 / 更新 VLESS（入口端口、伪装站）
+  vless links   查看 VLESS 链接
+  vless rotate 出口IP或端口
+                给这条代理换 UUID，旧链接立即失效
+  vless off     停用 VLESS（密钥和 UUID 保留）
+
+免交互（环境变量）：
+  DEPLOY=all|socks5|vless   部署方式：全部 / 只装 SOCKS5 / 只装 VLESS
   V4_MODE=keep|fixed|rand   IPv4：沿用 / 统一账号 / 随机
   V6_MODE=seq|rand          IPv6：顺序端口 + 统一账号 / 随机
   ENTRY=v6|v4               IPv6 代理的连接地址
   CM_USER  CM_PASS  CM_PORT  CM_V6_PORT
                             指定统一账号、密码、IPv4 端口、IPv6 起始端口
+  VLESS_PORT  VLESS_SNI     VLESS 入口端口（默认 443）、伪装站（默认 www.logitech.com）
   例：V4_MODE=rand V6_MODE=rand cm create
+      DEPLOY=vless VLESS_PORT=8443 cm deploy
 EOF
 }
 
 header() {
-    local out ver='未安装' state count=0
+    local out ver='未安装' state count=0 socks='对外' vless='未部署'
     if command -v gost >/dev/null; then
         out="$(gost -V 2>&1 || true)"
         read -r _ ver _ <<< "$out"
@@ -711,12 +1418,24 @@ header() {
     if [[ -f $PROXIES ]]; then
         count="$(grep -c . "$PROXIES" || true)"
     fi
+    if socks_local; then
+        socks='只在本机'
+    fi
+    case "$(vless_py get enabled)" in
+        1)  if systemctl is-active --quiet cm-xray.service; then
+                vless="${GREEN}运行中${RESET}（端口 $(vless_py get port)）"
+            else
+                vless="${RED}未运行${RESET}"
+            fi ;;
+        0)  vless='已停用' ;;
+    esac
     printf '\033[H\033[2J' >&2
     cat >&2 <<EOF
 ${CYAN}${BOLD}========================================
-   cm-socks  ·  GOST SOCKS5 管理面板
+   cm-socks  ·  GOST SOCKS5 + VLESS 管理面板
 ========================================${RESET}
    GOST：${ver:-未知}    服务：${state}    代理：${count} 条
+   SOCKS5：${socks}    VLESS：${vless}
 ----------------------------------------
    1) 安装 / 更新 GOST
    2) 创建 / 重建 SOCKS5 代理
@@ -728,6 +1447,8 @@ ${CYAN}${BOLD}========================================
    8) 查看日志
    9) 更新 cm 面板
   10) 卸载
+  11) VLESS 加密入口
+  12) 一键部署（全部 / 只装 SOCKS5 / 只装 VLESS）
    0) 退出
 ----------------------------------------
 EOF
@@ -762,6 +1483,8 @@ menu() {
                 if (( RC == 0 )); then exec "$CM_BIN"; fi ;;
             10) run cmd_uninstall
                 if [[ ! -e $CM_BIN ]]; then exit 0; fi ;;
+            11) run vless_menu ;;
+            12) run cmd_deploy ;;
             0|q|Q) exit 0 ;;
             *)  warn "无效选项：$choice" ;;
         esac
@@ -776,6 +1499,8 @@ main() {
     need_root
     case "${1:-}" in
         '')         menu ;;
+        deploy)     cmd_deploy ;;
+        vless)      shift; cmd_vless "$@" ;;
         install)    cmd_install ;;
         create)     cmd_create ;;
         list)       cmd_list ;;

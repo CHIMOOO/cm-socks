@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# cm-socks 一键安装：安装依赖和 GOST 3，创建 SOCKS5 代理，之后输入 cm 进入管理面板。
+# cm-socks 一键安装：先选部署方式（全部 / 只装 SOCKS5 / 只装 VLESS），
+# 安装 GOST 3 和 Xray，创建 SOCKS5 代理和 VLESS 加密入口，之后输入 cm 进入管理面板。
 #
 #   bash <(curl -fsSL https://raw.githubusercontent.com/CHIMOOO/cm-socks/main/install.sh)
 #
-# 免交互示例：V4_MODE=rand V6_MODE=rand ENTRY=v6 bash <(curl -fsSL ...)
+# 免交互示例：DEPLOY=all V4_MODE=rand V6_MODE=rand bash <(curl -fsSL ...)
 set -euo pipefail
 
 REPO=CHIMOOO/cm-socks
@@ -41,8 +42,14 @@ main() {
     install -m 755 "$tmp" "$CM_BIN.new"
     mv -f "$CM_BIN.new" "$CM_BIN"
 
-    "$CM_BIN" install
-    "$CM_BIN" create
+    # 最新 Release 里的 cm 还没有 deploy 时，按原来的步骤只装 SOCKS5。
+    # grep 不加 -q：读完全部输出，免得 cm 被 SIGPIPE 打断、在 pipefail 下误判。
+    if "$CM_BIN" help | grep '^  deploy ' >/dev/null; then
+        "$CM_BIN" deploy
+    else
+        "$CM_BIN" install
+        "$CM_BIN" create
+    fi
 
     printf '\n安装完成，以后输入 cm 即可进入管理面板\n' >&2
 }

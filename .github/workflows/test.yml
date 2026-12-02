@@ -20,8 +20,18 @@ jobs:
       - name: 换成本次提交的 cm 继续测试
         run: sudo install -m 755 cm /usr/local/bin/cm
 
-      - name: 再次创建（沿用已有 IPv4）
-        run: sudo cm create
+      - name: 一键部署（无终端默认全部：SOCKS5 + VLESS）
+        run: |
+          sudo cm deploy
+          systemctl is-active cm-xray.service
+          sudo test -s /etc/gost-auto/vless.txt
+
+      - name: 再次创建（沿用已有 IPv4，VLESS 链接不变）
+        run: |
+          before="$(sudo cat /etc/gost-auto/vless.txt)"
+          sudo cm create
+          after="$(sudo cat /etc/gost-auto/vless.txt)"
+          [ "$before" = "$after" ]
 
       - name: 全随机创建
         run: sudo V4_MODE=rand V6_MODE=rand cm create
@@ -34,5 +44,90 @@ jobs:
           auth="${url#socks5://}"
           curl -fsS --proxy "socks5h://${auth%@*}@127.0.0.1:${url##*:}" https://api.ipify.org
 
+      # VLESS 客户端也用装好的 cm-xray：本机 SOCKS 10808 -> VLESS -> 127.0.0.1:入口端口。
+      - name: 准备 VLESS 客户端
+        run: |
+          cat > "$RUNNER_TEMP/client.py" <<'PY'
+          import json, sys
+          from urllib.parse import parse_qs, unquote, urlsplit
+          u = urlsplit(sys.argv[1])
+          q = {k: v[0] for k, v in parse_qs(u.query).items()}
+          json.dump({
+              "inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks"}],
+              "outbounds": [{
+                  "protocol": "vless",
+                  "settings": {"vnext": [{"address": "127.0.0.1", "port": u.port, "users": [
+                      {"id": unquote(u.username), "encryption": q["encryption"], "flow": q["flow"]}]}]},
+                  "streamSettings": {"network": "raw", "security": "reality", "realitySettings": {
+                      "serverName": q["sni"], "fingerprint": q["fp"],
+                      "password": q["pbk"], "shortId": q["sid"]}},
+              }],
+          }, sys.stdout)
+          PY
+          cat > "$RUNNER_TEMP/via-vless.sh" <<'SH'
+          # via-vless.sh 链接 URL：经这条 VLESS 链接访问 URL
+          set -u
+          python3 "$RUNNER_TEMP/client.py" "$1" > "$RUNNER_TEMP/client.json"
+          /usr/local/bin/cm-xray run -config "$RUNNER_TEMP/client.json" > "$RUNNER_TEMP/client.log" 2>&1 &
+          pid=$!
+          sleep 2
+          curl -fsS --max-time 15 --socks5-hostname 127.0.0.1:10808 "$2"
+          rc=$?
+          kill "$pid"
+          wait "$pid" 2>/dev/null
+          exit "$rc"
+          SH
+
+      - name: 通过 VLESS 访问外网，出口和 SOCKS5 一样
+        run: |
+          link="$(sudo head -n 1 /etc/gost-auto/vless.txt)"
+          expected="$(curl -4 -fsS https://api.ipify.org)"
+          actual="$(bash "$RUNNER_TEMP/via-vless.sh" "$link" https://api.ipify.org)"
+          echo "expected=$expected actual=$actual"
+          [ "$actual" = "$expected" ]
+
+      - name: 经 VLESS 访问本机被拦
+        run: |
+          python3 -m http.server 18080 --bind 127.0.0.1 > /dev/null 2>&1 &
+          sleep 1
+          curl -fsS -o /dev/null http://127.0.0.1:18080/
+          link="$(sudo head -n 1 /etc/gost-auto/vless.txt)"
+          if bash "$RUNNER_TEMP/via-vless.sh" "$link" http://127.0.0.1:18080/; then
+            echo '本机网站不应该能经 VLESS 访问' >&2
+            exit 1
+          fi
+
+      - name: 换 UUID 后旧链接失效，新链接可用
+        run: |
+          old="$(sudo head -n 1 /etc/gost-auto/vless.txt)"
+          sudo cm vless rotate "$(curl -4 -fsS https://api.ipify.org)"
+          new="$(sudo head -n 1 /etc/gost-auto/vless.txt)"
+          [ "$old" != "$new" ]
+          if bash "$RUNNER_TEMP/via-vless.sh" "$old" https://api.ipify.org; then
+            echo '旧链接不应该还能用' >&2
+            exit 1
+          fi
+          bash "$RUNNER_TEMP/via-vless.sh" "$new" https://api.ipify.org
+
+      - name: 只装 VLESS：SOCKS5 只在本机监听，VLESS 照常可用
+        run: |
+          sudo DEPLOY=vless cm deploy
+          sudo ss -Hltnp | grep '"gost"'
+          if sudo ss -Hltnp | grep '"gost"' | grep -v ' 127\.0\.0\.1:'; then
+            echo 'SOCKS5 不应该对外监听' >&2
+            exit 1
+          fi
+          link="$(sudo head -n 1 /etc/gost-auto/vless.txt)"
+          bash "$RUNNER_TEMP/via-vless.sh" "$link" https://api.ipify.org
+
       - name: 服务状态
-        run: sudo cm status
+        run: |
+          sudo cm status
+          sudo cm vless
+
+      - name: 停用 VLESS
+        run: |
+          sudo cm vless off
+          if systemctl is-active --quiet cm-xray.service; then exit 1; fi
+          sudo DEPLOY=all cm deploy
+          systemctl is-active cm-xray.service
