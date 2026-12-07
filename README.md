@@ -81,7 +81,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/CHIMOOO/cm-socks/main/instal
 - **每个出口 IP 一个 VLESS 用户（UUID）**，Xray 按用户把流量交给那条 SOCKS5 代理，出口 IP 和原来一样。所有代理共用一个入口端口（默认 443），用 UUID 区分。
 - 链接示例：`vless://UUID@服务器IP:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.logitech.com&fp=chrome&pbk=公钥&sid=shortId&type=tcp#IPv4-出口IP`，v2rayN、Clash Verge（Mihomo）等能直接导入。
 - 伪装站默认 `www.logitech.com`，部署时从服务器检查它支持 TLS 1.3 和 HTTP/2。别用 apple、microsoft、cloudflare 这类被大量代理借用过的站。
-- 入口端口尽量用 443；443 被网站占了就换一个，比如 `VLESS_PORT=8443 cm vless setup`，但非 443 更容易被封。
+- 入口端口尽量用 443；443 被网站占了，可以让 nginx 按域名分流、和网站共用 443（见下面「和网站共用 443」），或者换一个端口，比如 `VLESS_PORT=8443 cm vless setup`，但非 443 更容易被封。
 - 重建代理（`cm create`、`cm account`）后 VLESS 自动跟上：出口 IP 没变的，链接不变；新出口自动配新 UUID。
 - 经 VLESS 访问内网地址、服务器自己（包括解析到这些地址的域名）一律拦下；UDP 也拦下（GOST 代理只走 TCP，浏览器的 QUIC 会退回 TCP）。
 - Xray 固定 v26.11.9，下载后核对 SHA256，装到 `/usr/local/bin/cm-xray`，不碰服务器上已有的 `xray`。`cm-xray` 服务用临时用户运行，配置只有 root 能读，由 systemd 从标准输入交给 Xray；不写访问日志。
@@ -98,6 +98,50 @@ cm vless off                  # 停用；密钥和 UUID 保留，再 setup 链�
 ```
 
 `cm list` 会同时列出 SOCKS5 和 VLESS 链接（标题写到标准错误，标准输出只有链接）。
+
+### 和网站共用 443
+
+443 被 nginx 上的网站占着，又想让 VLESS 也走 443：让 nginx 在 443 上只看 TLS 握手里的域名（SNI）来分流，不解密。伪装站的域名转给 Xray，其他照旧给网站；Xray 改在本机地址监听，链接里仍写 443。
+
+```text
+客户端 --> :443（nginx stream，按 SNI 分流）
+             ├─ www.logitech.com --> 127.0.0.1:10443（Xray）
+             └─ 其他域名         --> [::1]:443（网站）
+```
+
+```bash
+VLESS_PORT=443 VLESS_LISTEN=127.0.0.1:10443 cm vless setup
+```
+
+- Xray 只在 `VLESS_LISTEN` 上监听（只能是 `127.0.0.1` 或 `::1` 上的端口），而且只收带 PROXY protocol 的连接，所以 nginx 要开 `proxy_protocol on`。
+- 这时不检查入口端口有没有被占用（它是 nginx 的），检查的是 `VLESS_LISTEN` 的端口。
+- 网站也会收到 PROXY protocol，要用 `real_ip_header proxy_protocol` 还原客户端 IP，不然日志、按 IP 放行的规则看到的都是本机地址。
+- 用 cm 换了伪装站，nginx 里的域名要一起改。
+- `VLESS_LISTEN=off cm vless setup` 恢复成 Xray 直接监听入口端口。
+
+nginx 配置示例（需要 `stream` 和 `ssl_preread` 模块，`stream {}` 写在 `http {}` 外面）：
+
+```nginx
+stream {
+    map $ssl_preread_server_name $vless_or_web {
+        www.logitech.com  127.0.0.1:10443;   # 伪装站 -> Xray
+        default           [::1]:443;         # 其他 -> 网站
+    }
+    server {
+        listen 443;
+        ssl_preread on;
+        proxy_pass $vless_or_web;
+        proxy_protocol on;
+    }
+}
+
+# 网站的 server {} 里，把 listen 443 ssl; 改成：
+#     listen [::1]:443 ssl proxy_protocol;
+#     set_real_ip_from ::1;
+#     real_ip_header proxy_protocol;
+```
+
+网站改到 `[::1]:443` 而不是换个端口：端口还是 443，按端口判断的跳转规则（比如宝塔的「强制 HTTPS」）不用改。stream 的 `listen 443` 和网站原来的监听是同一个地址，`nginx -s reload` 时直接沿用，已有连接不会断。用宝塔的话，在面板里改这个站点的设置可能把 `listen 443 ssl` 写回去，改完检查一下。
 
 ## 免交互安装
 
@@ -126,6 +170,7 @@ DEPLOY=vless V4_MODE=rand V6_MODE=rand VLESS_PORT=8443 bash <(curl -fsSL https:/
 | `GOST_VERSION` | 如 `v3.3.0` | 安装指定版本的 GOST，不填就装最新版 |
 | `VLESS_PORT` | 端口号 | VLESS 入口端口，默认 443 |
 | `VLESS_SNI` | 域名 | 伪装站，默认 `www.logitech.com` |
+| `VLESS_LISTEN` | 如 `127.0.0.1:10443`，或 `off` | Xray 改在本机地址监听，入口端口留给按域名分流的 nginx（见「和网站共用 443」）；`off` 恢复直接监听 |
 
 这些变量同样适用于 `cm deploy`、`cm create`、`cm vless setup`，例如 `V4_MODE=rand cm create`。
 
@@ -139,7 +184,7 @@ DEPLOY=vless V4_MODE=rand V6_MODE=rand VLESS_PORT=8443 bash <(curl -fsSL https:/
 | `/etc/gost-auto/config.json` | GOST 配置（上一版备份为 `config.json.bak`） |
 | `/etc/gost-auto/cm.conf` | 统一账号、端口，SOCKS5 是否只在本机 |
 | `/etc/gost-auto/proxies.txt` | 验证通过的 SOCKS5 代理列表 |
-| `/etc/gost-auto/vless.json` | VLESS 密钥、shortId、入口端口、伪装站、每个出口的 UUID |
+| `/etc/gost-auto/vless.json` | VLESS 密钥、shortId、入口端口、伪装站、本机监听地址（`VLESS_LISTEN`）、每个出口的 UUID |
 | `/etc/gost-auto/xray.json` | Xray 配置（含到本机 SOCKS5 的账号） |
 | `/etc/gost-auto/vless.txt` | VLESS 链接 |
 | `/etc/systemd/system/gost.service` | GOST 系统服务 |

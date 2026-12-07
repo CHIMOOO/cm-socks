@@ -351,10 +351,14 @@ PY
     # 要部署或已部署 VLESS 时，GOST 避开它的入口端口。
     local want_vless=0
     VLESS_BUSY=''
+    # Xray 改在本机地址监听时（VLESS_LISTEN），那个端口也要避开。
+    local vless_listen
     if [[ -n ${VLESS_PORT_SEL:-} ]]; then
-        want_vless=1 VLESS_BUSY=$VLESS_PORT_SEL
+        vless_listen=${VLESS_LISTEN_SEL:-}
+        want_vless=1 VLESS_BUSY="$VLESS_PORT_SEL ${vless_listen##*:}"
     elif vless_enabled; then
-        want_vless=1 VLESS_BUSY="$(vless_py get port)"
+        vless_listen="$(vless_py get listen)"
+        want_vless=1 VLESS_BUSY="$(vless_py get port) ${vless_listen##*:}"
     fi
 
     export SERVER_IP WORK V4_MODE V6_MODE ENTRY OLD_V4 SOCKS_LOCAL VLESS_BUSY \
@@ -402,8 +406,9 @@ for line in (work / "listen.txt").read_text().splitlines():
     port = fields[3].rsplit(":", 1)[-1]
     if port.isdigit():
         busy.add(int(port))
-if os.environ.get("VLESS_BUSY", "").isdigit():
-    busy.add(int(os.environ["VLESS_BUSY"]))
+for value in os.environ.get("VLESS_BUSY", "").split():
+    if value.isdigit():
+        busy.add(int(value))
 
 # 已确定的端口，随机端口和顺序端口都要避开。
 reserved = set()
@@ -809,6 +814,22 @@ def check_sni(name):
     return name
 
 
+def parse_listen(value):
+    """VLESS_LISTEN：Xray 在本机哪个地址监听，写成 127.0.0.1:10443 或 [::1]:10443。"""
+    host, sep, port = value.strip().rpartition(":")
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+        port = int(port)
+    except ValueError:
+        address = None
+    if not sep or address is None or not 1 <= port <= 65535:
+        raise Bad(f"VLESS_LISTEN 要写成 本机IP:端口，例如 127.0.0.1:10443：{value}")
+    # 只收 PROXY protocol，客户端直连会失败，所以只允许本机地址，前面必须有分流。
+    if not address.is_loopback:
+        raise Bad(f"VLESS_LISTEN 只能是本机地址（127.0.0.1 或 ::1）：{value}")
+    return (f"[{address}]" if address.version == 6 else str(address)) + f":{port}"
+
+
 def shown_egress(state, egress):
     """IPv4 代理的出口是网卡地址（云主机上常是内网地址），对外显示成公网 IPv4。"""
     return egress if ":" in egress else state["host"]
@@ -870,6 +891,10 @@ def act_sni(name):
     print(check_sni(name))
 
 
+def act_listen(value):
+    print(parse_listen(value))
+
+
 def act_build(host, port, sni, rotate):
     """按现有 GOST 代理生成 Xray 配置、新状态和链接，写到 *.new.*，由 cm 检查通过后替换。"""
     state = load(STATE, {})
@@ -883,6 +908,12 @@ def act_build(host, port, sni, rotate):
     state["sni"] = sni or state.get("sni") or ""
     if not (state["host"] and state["port"] and state["sni"]):
         raise Bad("缺少服务器地址、入口端口或伪装站：cm vless setup")
+    # CM_VLESS_LISTEN：off = 恢复直接监听入口端口；留空 = 沿用。
+    listen = os.environ.get("CM_VLESS_LISTEN", "")
+    if listen == "off":
+        state.pop("listen", None)
+    elif listen:
+        state["listen"] = parse_listen(listen)
     state["enabled"] = True
 
     # 每个出口 IP 一个 UUID：重建代理后链接不变，没了的出口就去掉。
@@ -919,25 +950,34 @@ def act_build(host, port, sni, rotate):
         rules.append({"type": "field", "user": [p["egress"]], "outboundTag": tag})
         links.append(link(state, users[p["egress"]], p["egress"]))
 
+    inbound = {
+        "tag": "vless",
+        "listen": "0.0.0.0",
+        "port": state["port"],
+        "protocol": "vless",
+        "settings": {"clients": clients, "decryption": "none"},
+        "streamSettings": {
+            "network": "raw",
+            "security": "reality",
+            "realitySettings": {
+                "target": state["sni"] + ":443",
+                "serverNames": [state["sni"]],
+                "privateKey": state["private_key"],
+                "shortIds": [state["short_id"]],
+            },
+        },
+    }
+    if state.get("listen"):
+        # 入口端口由前面的 nginx 等占着，按伪装站域名转到这里，用 PROXY protocol 带上客户端 IP。
+        # 链接里仍写入口端口。
+        host, _, port = state["listen"].rpartition(":")
+        inbound["listen"] = host.strip("[]")
+        inbound["port"] = int(port)
+        inbound["streamSettings"]["sockopt"] = {"acceptProxyProtocol": True}
+
     config = {
         "log": {"loglevel": "warning", "access": "none"},
-        "inbounds": [{
-            "tag": "vless",
-            "listen": "0.0.0.0",
-            "port": state["port"],
-            "protocol": "vless",
-            "settings": {"clients": clients, "decryption": "none"},
-            "streamSettings": {
-                "network": "raw",
-                "security": "reality",
-                "realitySettings": {
-                    "target": state["sni"] + ":443",
-                    "serverNames": [state["sni"]],
-                    "privateKey": state["private_key"],
-                    "shortIds": [state["short_id"]],
-                },
-            },
-        }],
+        "inbounds": [inbound],
         "outbounds": outbounds,
         # 按需解析域名，解析到内网或本机的域名也拦下。
         "routing": {"domainStrategy": "IPOnDemand", "rules": rules},
@@ -961,6 +1001,9 @@ def act_status(active):
         status = "已停用"
     print(f"VLESS：{status}    入口：{state.get('host', '?')}:{state.get('port', '?')}"
           f"    伪装站：{state.get('sni', '?')}    用户：{len(state.get('users', {}))} 个")
+    if state.get("listen"):
+        print(f"Xray 只在 {state['listen']} 监听：入口端口 {state.get('port', '?')} 由前面的分流"
+              f"按伪装站域名转进来（PROXY protocol）；恢复直接监听：VLESS_LISTEN=off cm vless setup")
     print(f"公钥 pbk：{state.get('public_key')}    shortId：{state.get('short_id')}")
     if state.get("enabled") and state.get("sni"):
         try:
@@ -975,7 +1018,7 @@ def main():
     action, *args = sys.argv[1:]
     actions = {
         "get": act_get, "init": act_init, "portfree": act_portfree, "sni": act_sni,
-        "build": act_build, "off": act_off, "status": act_status,
+        "listen": act_listen, "build": act_build, "off": act_off, "status": act_status,
     }
     try:
         actions[action](*args)
@@ -989,7 +1032,7 @@ PY
 
 vless_py() {
     CM_DIR=$DIR CM_CONFIG=$CONFIG CM_VLESS_STATE=$VLESS_STATE CM_XRAY=$XRAY_BIN \
-        python3 -c "$VLESS_PY" "$@"
+        CM_VLESS_LISTEN=${VLESS_LISTEN_SEL:-} python3 -c "$VLESS_PY" "$@"
 }
 
 vless_enabled() { [[ -f $VLESS_STATE && "$(vless_py get enabled)" == 1 ]]; }
@@ -1081,7 +1124,7 @@ EOF
 # 备好 VLESS 要用的：Xray、密钥、入口端口、伪装站。都没问题才往下走，
 # 选好的端口和伪装站放进 VLESS_PORT_SEL / VLESS_SNI_SEL，生效后才写进状态。
 vless_prepare() {
-    local interactive=${1:-} ver port sni answer
+    local interactive=${1:-} ver port sni answer listen
     ver="$(systemctl --version 2>/dev/null | sed -n '1s/^systemd \([0-9]*\).*/\1/p')"
     if [[ -z $ver ]] || (( ver < 236 )); then
         fail "VLESS 需要 systemd 236 或更新的系统（当前：${ver:-未知}），CentOS 7 这类老系统不支持"
@@ -1107,14 +1150,24 @@ vless_prepare() {
     fi
 
     valid_port "$port" || fail "端口不合法：$port"
-    ss -Hltnp | vless_py portfree "$port" ||
-        fail "端口 ${port} 已被占用（网站、别的程序或 SOCKS5 代理），换一个：VLESS_PORT=端口 cm vless setup"
+    # VLESS_LISTEN：Xray 只在本机地址监听，入口端口留给前面按域名分流的 nginx 等。
+    listen=${VLESS_LISTEN:-$(vless_py get listen)}
+    [[ $listen == off ]] && listen=''
+    if [[ -n $listen ]]; then
+        listen="$(vless_py listen "$listen")" || fail 'VLESS_LISTEN 不对，例如：VLESS_LISTEN=127.0.0.1:10443 cm vless setup'
+        ss -Hltnp | vless_py portfree "${listen##*:}" ||
+            fail "端口 ${listen##*:} 已被占用，换一个：VLESS_LISTEN=127.0.0.1:端口 cm vless setup"
+    else
+        ss -Hltnp | vless_py portfree "$port" ||
+            fail "端口 ${port} 已被占用（网站、别的程序或 SOCKS5 代理），换一个：VLESS_PORT=端口 cm vless setup"
+    fi
     info "检查伪装站 ${sni}…"
     sni="$(vless_py sni "$sni")" ||
         fail '伪装站不能用，换一个：VLESS_SNI=域名 cm vless setup'
     (( port == 443 )) || warn "入口用 ${port} 而不是 443，更容易被识别和封锁"
     VLESS_PORT_SEL=$port
     VLESS_SNI_SEL=$sni
+    VLESS_LISTEN_SEL=${listen:-off}
 }
 
 # 按现有 GOST 代理生成 Xray 配置，检查通过才替换并重启；起不来就换回原来的。
@@ -1171,6 +1224,9 @@ vless_setup() {
     [[ -n $host ]] || fail '无法获取公网 IPv4'
     vless_apply "$host" "$VLESS_PORT_SEL" "$VLESS_SNI_SEL"
     info "VLESS 已开启：入口 TCP ${VLESS_PORT_SEL}，伪装站 ${VLESS_SNI_SEL}"
+    if [[ $VLESS_LISTEN_SEL != off ]]; then
+        info "Xray 只在 ${VLESS_LISTEN_SEL} 监听；要由前面的 nginx 按伪装站域名把 ${VLESS_PORT_SEL} 转过来，并开 PROXY protocol"
+    fi
     vless_print_links
     if ! socks_local; then
         printf 'SOCKS5 仍对外开放；客户端都换成 VLESS 后，可执行 DEPLOY=vless cm deploy 改成只在本机监听。\n' >&2
@@ -1399,6 +1455,8 @@ cm-socks —— GOST 3 SOCKS5 代理 + VLESS 加密入口，部署与管理面�
   CM_USER  CM_PASS  CM_PORT  CM_V6_PORT
                             指定统一账号、密码、IPv4 端口、IPv6 起始端口
   VLESS_PORT  VLESS_SNI     VLESS 入口端口（默认 443）、伪装站（默认 www.logitech.com）
+  VLESS_LISTEN              入口端口被网站占着时，Xray 改在本机监听（如 127.0.0.1:10443），
+                            由 nginx 按伪装站域名转过来并开 PROXY protocol；off 恢复直接监听
   例：V4_MODE=rand V6_MODE=rand cm create
       DEPLOY=vless VLESS_PORT=8443 cm deploy
 EOF

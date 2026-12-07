@@ -120,6 +120,53 @@ jobs:
           link="$(sudo head -n 1 /etc/gost-auto/vless.txt)"
           bash "$RUNNER_TEMP/via-vless.sh" "$link" https://api.ipify.org
 
+      # 443 被网站占着时：Xray 只在本机监听，nginx stream 按伪装站域名转过去，带 PROXY protocol。
+      - name: VLESS_LISTEN：和网站共用 443，链接不变
+        run: |
+          if sudo VLESS_LISTEN=0.0.0.0:10443 cm vless setup; then
+            echo 'VLESS_LISTEN 不应该接受非本机地址' >&2
+            exit 1
+          fi
+          before="$(sudo cat /etc/gost-auto/vless.txt)"
+          sudo VLESS_LISTEN=127.0.0.1:10443 cm vless setup
+          [ "$before" = "$(sudo cat /etc/gost-auto/vless.txt)" ]
+          sudo ss -Hltnp | grep '"cm-xray"'
+          if sudo ss -Hltnp | grep '"cm-xray"' | grep -v ' 127\.0\.0\.1:10443 '; then
+            echo 'Xray 应该只在 127.0.0.1:10443 监听' >&2
+            exit 1
+          fi
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nginx libnginx-mod-stream > /dev/null
+          cat > "$RUNNER_TEMP/sni.conf" <<'NGX'
+          include /etc/nginx/modules-enabled/*.conf;
+          pid /tmp/cm-sni-nginx.pid;
+          error_log /tmp/cm-sni-nginx.log;
+          events {}
+          stream {
+              map $ssl_preread_server_name $up {
+                  www.logitech.com  127.0.0.1:10443;
+                  default           127.0.0.1:9;
+              }
+              server {
+                  listen 443;
+                  ssl_preread on;
+                  proxy_pass $up;
+                  proxy_protocol on;
+              }
+          }
+          NGX
+          sudo nginx -c "$RUNNER_TEMP/sni.conf" || { sudo cat /tmp/cm-sni-nginx.log; exit 1; }
+          link="$(sudo head -n 1 /etc/gost-auto/vless.txt)"
+          bash "$RUNNER_TEMP/via-vless.sh" "$link" https://api.ipify.org
+
+          # 恢复成 Xray 直接监听 443
+          sudo nginx -c "$RUNNER_TEMP/sni.conf" -s quit
+          sleep 2
+          sudo VLESS_LISTEN=off cm vless setup
+          sudo ss -Hltnp | grep '"cm-xray"' | grep ':443 '
+          bash "$RUNNER_TEMP/via-vless.sh" "$link" https://api.ipify.org
+
       - name: 服务状态
         run: |
           sudo cm status
